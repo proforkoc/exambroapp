@@ -28,6 +28,7 @@ data class ExamEntryUiState(
     val integrityReport: DeviceIntegrityReport? = null,
     val qrFeedback: QrScanFeedback = QrScanFeedback.IdleScanning,
     val decodedPackage: DecodedExamPackage? = null,
+    val qrScanNotification: String? = null,
     val examToken: String = "",
     val nis: String = "",
     val semesterPin: String = "",
@@ -74,11 +75,18 @@ class ExamEntryViewModel(application: Application) : AndroidViewModel(applicatio
             when (val result = repository.decodeQrPayload(cleaned)) {
                 is ApiResult.Success -> {
                     val pkg = result.data
+                    val extractedToken = pkg.examToken?.trim().orEmpty()
+                    val toastMsg = if (extractedToken.isNotBlank()) {
+                        "QR berhasil dipindai! Token Ujian \"$extractedToken\" terisi otomatis."
+                    } else {
+                        "QR paket ujian berhasil dipindai (${pkg.packageName})."
+                    }
                     _uiState.update { state ->
                         state.copy(
                             qrFeedback = QrScanFeedback.Validated(pkg),
                             decodedPackage = pkg,
-                            examToken = pkg.examToken?.takeIf { it.isNotBlank() } ?: state.examToken
+                            qrScanNotification = toastMsg,
+                            examToken = extractedToken.ifBlank { state.examToken }
                         )
                     }
                 }
@@ -91,9 +99,18 @@ class ExamEntryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun consumeQrScanNotification() {
+        _uiState.update { it.copy(qrScanNotification = null) }
+    }
+
     fun resetQrScanner() {
         scanConsumed = false
-        _uiState.update { it.copy(qrFeedback = QrScanFeedback.IdleScanning) }
+        _uiState.update {
+            it.copy(
+                qrFeedback = QrScanFeedback.IdleScanning,
+                qrScanNotification = null
+            )
+        }
     }
 
     fun updateExamToken(value: String) {

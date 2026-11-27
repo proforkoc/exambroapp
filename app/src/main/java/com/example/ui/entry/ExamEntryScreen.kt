@@ -2,7 +2,10 @@ package com.example.ui.entry
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
@@ -65,6 +69,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -74,6 +82,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,7 +95,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -96,6 +107,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -137,6 +149,8 @@ fun ExamEntryScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val activity = context as? Activity
+    val haptic = LocalHapticFeedback.current
+    val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
         if (activity != null) {
@@ -147,6 +161,18 @@ fun ExamEntryScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (activity != null) {
             viewModel.refreshIntegrity(activity)
+        }
+    }
+
+    LaunchedEffect(state.qrScanNotification) {
+        val message = state.qrScanNotification
+        if (!message.isNullOrBlank()) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short
+            )
+            viewModel.consumeQrScanNotification()
         }
     }
 
@@ -162,7 +188,17 @@ fun ExamEntryScreen(
 
     Scaffold(
         containerColor = LightBackground,
-        contentWindowInsets = WindowInsets.safeDrawing
+        contentWindowInsets = WindowInsets.safeDrawing,
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = EmeraldSafe,
+                    contentColor = Color.White,
+                    shape = MaterialTheme.shapes.medium
+                )
+            }
+        }
     ) { innerPadding ->
         Box(
             modifier = Modifier
@@ -636,12 +672,15 @@ private fun EmbeddedQrScannerCard(
     onResetQr: () -> Unit
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permissionRequested by remember { mutableStateOf(false) }
+    var permissionPermanentlyDenied by remember { mutableStateOf(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
 
@@ -649,10 +688,27 @@ private fun EmbeddedQrScannerCard(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
+        permissionRequested = true
+        if (!granted && activity != null) {
+            permissionPermanentlyDenied =
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
+        } else {
+            permissionPermanentlyDenied = false
+        }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        val grantedNow = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        hasCameraPermission = grantedNow
+        if (grantedNow) {
+            permissionPermanentlyDenied = false
+        }
     }
 
     LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
+        if (!hasCameraPermission && !permissionRequested) {
+            permissionRequested = true
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
@@ -737,17 +793,47 @@ private fun EmbeddedQrScannerCard(
                             modifier = Modifier.size(32.dp)
                         )
                         Text(
-                            text = "Izinkan kamera untuk memindai QR paket ujian dan mengisi Token Ujian secara otomatis.",
+                            text = if (permissionPermanentlyDenied) {
+                                "Izin kamera ditolak permanen. Buka Pengaturan Aplikasi untuk mengaktifkan izin Kamera agar QR dapat dipindai."
+                            } else {
+                                "Izinkan kamera untuk memindai QR paket ujian dan mengisi Token Ujian secara otomatis."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary,
                             textAlign = TextAlign.Center
                         )
-                        OutlinedButton(
-                            onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                            border = BorderStroke(1.dp, BrandPrimary),
-                            modifier = Modifier.testTag("grant_camera_permission_button")
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Aktifkan Kamera QR", color = BrandPrimary)
+                            OutlinedButton(
+                                onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                                border = BorderStroke(1.dp, BrandPrimary),
+                                modifier = Modifier.testTag("grant_camera_permission_button")
+                            ) {
+                                Text("Aktifkan Kamera QR", color = BrandPrimary)
+                            }
+                            if (permissionPermanentlyDenied) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                        }
+                                        context.startActivity(intent)
+                                    },
+                                    border = BorderStroke(1.dp, LightBorder),
+                                    modifier = Modifier.testTag("open_camera_settings_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Settings,
+                                        contentDescription = null,
+                                        tint = TextPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Pengaturan", color = TextPrimary)
+                                }
+                            }
                         }
                     }
                 }
@@ -788,29 +874,44 @@ private fun EmbeddedQrScannerCard(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "Memvalidasi payload QR ke server...",
+                                text = "Membaca QR Code & mencocokkan paket ujian...",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = BrandPrimary
                             )
                         }
                     }
                     is QrScanFeedback.Validated -> {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        val pkg = qrFeedback.examPackage
+                        Surface(
+                            color = EmeraldContainer,
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, EmeraldSafe.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("qr_scan_success_banner")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = EmeraldSafe,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "QR tervalidasi (${qrFeedback.examPackage.packageName}).",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = EmeraldSafe,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CheckCircle,
+                                    contentDescription = null,
+                                    tint = EmeraldSafe,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (!pkg.examToken.isNullOrBlank()) {
+                                        "QR berhasil dipindai! Token Ujian ${pkg.examToken} telah diisi otomatis."
+                                    } else {
+                                        "QR tervalidasi (${pkg.packageName})."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = EmeraldSafe,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                     is QrScanFeedback.Error -> {
@@ -820,12 +921,16 @@ private fun EmbeddedQrScannerCard(
                             border = BorderStroke(1.dp, CrimsonDanger),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = qrFeedback.message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = CrimsonDanger,
-                                modifier = Modifier.padding(10.dp)
-                            )
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = qrFeedback.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = CrimsonDanger
+                                )
+                            }
                         }
                     }
                 }
@@ -871,8 +976,16 @@ private fun InlineCameraQrPreview(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val previewView = remember { PreviewView(context) }
+    val previewView = remember {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    val currentIsActive by rememberUpdatedState(isActive)
+    val currentOnQrDetected by rememberUpdatedState(onQrDetected)
+    val currentOnCameraBound by rememberUpdatedState(onCameraBound)
 
     val barcodeScanner = remember {
         val options = BarcodeScannerOptions.Builder()
@@ -895,7 +1008,7 @@ private fun InlineCameraQrPreview(
 
             imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                 val mediaImage = imageProxy.image
-                if (mediaImage == null || !isActive) {
+                if (mediaImage == null || !currentIsActive) {
                     imageProxy.close()
                     return@setAnalyzer
                 }
@@ -905,9 +1018,13 @@ private fun InlineCameraQrPreview(
                 )
                 barcodeScanner.process(inputImage)
                     .addOnSuccessListener { barcodes ->
-                        val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
+                        val raw = barcodes.firstNotNullOfOrNull { barcode ->
+                            barcode.rawValue?.takeIf { it.isNotBlank() }
+                                ?: barcode.displayValue?.takeIf { it.isNotBlank() }
+                                ?: barcode.url?.url?.takeIf { it.isNotBlank() }
+                        }
                         if (!raw.isNullOrBlank()) {
-                            onQrDetected(raw)
+                            currentOnQrDetected(raw)
                         }
                     }
                     .addOnCompleteListener {
@@ -923,7 +1040,7 @@ private fun InlineCameraQrPreview(
                     preview,
                     imageAnalysis
                 )
-                onCameraBound(camera)
+                currentOnCameraBound(camera)
             }
         }
         cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))

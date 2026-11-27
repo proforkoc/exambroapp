@@ -39,19 +39,35 @@ class AppConfigStore(context: Context) {
             .remove(KEY_ACTIVE_EXAM_URL)
             .remove(KEY_ACTIVE_PACKAGE_NAME)
             .remove(KEY_ACTIVE_STUDENT_INFO)
+            .remove(KEY_ACTIVE_EXAM_TOKEN)
+            .remove(KEY_ACTIVE_STUDENT_NIS)
             .apply()
     }
 
-    fun saveActiveExamMeta(examUrl: String, packageName: String, studentInfo: String) {
+    fun saveActiveExamMeta(
+        examUrl: String,
+        packageName: String,
+        studentInfo: String,
+        examToken: String = "",
+        studentNis: String = ""
+    ) {
         prefs.edit()
             .putString(KEY_ACTIVE_EXAM_URL, examUrl)
             .putString(KEY_ACTIVE_PACKAGE_NAME, packageName)
             .putString(KEY_ACTIVE_STUDENT_INFO, studentInfo)
+            .putString(KEY_ACTIVE_EXAM_TOKEN, examToken)
+            .putString(KEY_ACTIVE_STUDENT_NIS, studentNis)
             .apply()
     }
 
     fun getActiveExamUrl(): String =
         prefs.getString(KEY_ACTIVE_EXAM_URL, SERVER_BASE_URL).orEmpty().ifBlank { SERVER_BASE_URL }
+
+    fun getActiveExamToken(): String =
+        prefs.getString(KEY_ACTIVE_EXAM_TOKEN, "").orEmpty()
+
+    fun getActiveStudentNis(): String =
+        prefs.getString(KEY_ACTIVE_STUDENT_NIS, "").orEmpty()
 
     fun getViolationQueueJson(): String {
         val encrypted = prefs.getString(KEY_VIOLATION_QUEUE_ENC, null) ?: return "[]"
@@ -72,6 +88,8 @@ class AppConfigStore(context: Context) {
         private const val KEY_ACTIVE_EXAM_URL = "active_exam_url"
         private const val KEY_ACTIVE_PACKAGE_NAME = "active_package_name"
         private const val KEY_ACTIVE_STUDENT_INFO = "active_student_info"
+        private const val KEY_ACTIVE_EXAM_TOKEN = "active_exam_token"
+        private const val KEY_ACTIVE_STUDENT_NIS = "active_student_nis"
         private const val KEY_VIOLATION_QUEUE_ENC = "violation_queue_enc"
     }
 }

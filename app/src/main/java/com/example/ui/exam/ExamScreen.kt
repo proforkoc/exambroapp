@@ -89,11 +89,15 @@ import com.example.ui.theme.OnBrandPrimary
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
+import org.json.JSONObject
+
 /**
  * Bridge JavaScript resmi bernama "AndroidExamBridge" untuk menerima notifikasi
- * penyelesaian ujian maupun pelaporan pelanggaran dari halaman web ExamFlow Pro.
+ * penyelesaian ujian maupun pelaporan pelanggaran dari halaman web ExamFlow Pro,
+ * sekaligus menyediakan info sesi siswa terverifikasi bagi portal ujian.
  */
 class AndroidExamBridge(
+    private val sessionJson: String,
     private val onSubmitted: (String?) -> Unit,
     private val onJsViolation: (String) -> Unit
 ) {
@@ -114,6 +118,9 @@ class AndroidExamBridge(
 
     @JavascriptInterface
     fun getClientVersion(): String = BuildConfig.EXAMBRO_CLIENT_VERSION
+
+    @JavascriptInterface
+    fun getSessionJson(): String = sessionJson
 }
 
 @Composable
@@ -158,6 +165,9 @@ fun ExamScreen(
                     HardenedExamWebView(
                         examUrl = state.examUrl,
                         sessionToken = state.sessionToken,
+                        examToken = state.examToken,
+                        nis = state.nis,
+                        deviceId = state.deviceId,
                         clientKey = state.clientKey,
                         allowedHost = state.allowedHost,
                         onProgressChanged = { progress ->
@@ -300,6 +310,9 @@ private fun ExamHudBar(
 private fun HardenedExamWebView(
     examUrl: String,
     sessionToken: String,
+    examToken: String,
+    nis: String,
+    deviceId: String,
     clientKey: String,
     allowedHost: String,
     onProgressChanged: (Int) -> Unit,
@@ -317,6 +330,19 @@ private fun HardenedExamWebView(
                 put(ExambroHeaderInterceptor.HEADER_KEY, clientKey)
             }
         }
+    }
+
+    val sessionJson = remember(sessionToken, examToken, nis, deviceId) {
+        JSONObject().apply {
+            put("mode", "student")
+            put("role", "student")
+            put("view", "exam")
+            put("token", examToken)
+            put("nis", nis)
+            put("device_id", deviceId)
+            put("session_token", sessionToken)
+            put("client", BuildConfig.EXAMBRO_CLIENT_VERSION)
+        }.toString()
     }
 
     AndroidView(
@@ -362,6 +388,7 @@ private fun HardenedExamWebView(
                 // Daftarkan @JavascriptInterface AndroidExamBridge
                 addJavascriptInterface(
                     AndroidExamBridge(
+                        sessionJson = sessionJson,
                         onSubmitted = { payload -> post { onBridgeSubmitted(payload) } },
                         onJsViolation = { reason -> post { onBridgeViolation(reason) } }
                     ),
@@ -408,10 +435,29 @@ private fun HardenedExamWebView(
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         onProgressChanged(100)
-                        // Nonaktifkan seleksi teks & context menu di level DOM halaman ujian
+                        val escapedToken = JSONObject.quote(examToken)
+                        val escapedNis = JSONObject.quote(nis)
+                        val escapedDevice = JSONObject.quote(deviceId)
+                        val escapedClient = JSONObject.quote(BuildConfig.EXAMBRO_CLIENT_VERSION)
+                        // Nonaktifkan seleksi teks & context menu, sekaligus tanam konteks sesi siswa
                         view?.evaluateJavascript(
                             """
                             (function() {
+                              try {
+                                window.__EXAMBRO_STUDENT__ = {
+                                  mode: 'student',
+                                  role: 'student',
+                                  token: $escapedToken,
+                                  nis: $escapedNis,
+                                  device_id: $escapedDevice,
+                                  client: $escapedClient
+                                };
+                                sessionStorage.setItem('exambro_mode', 'student');
+                                sessionStorage.setItem('exambro_token', $escapedToken);
+                                sessionStorage.setItem('exambro_nis', $escapedNis);
+                                sessionStorage.setItem('exambro_device_id', $escapedDevice);
+                                sessionStorage.setItem('exambro_client', $escapedClient);
+                              } catch (e) {}
                               var style = document.createElement('style');
                               style.innerHTML = '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } input, textarea { -webkit-user-select: text !important; user-select: text !important; }';
                               document.head && document.head.appendChild(style);

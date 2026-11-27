@@ -23,6 +23,8 @@ android {
     buildConfigField("String", "EXAMBRO_CLIENT_VERSION", "\"ExambroPro-Android-v1\"")
     buildConfigField("String", "SERVER_BASE_URL", "\"https://proforkoc.github.io/exambro\"")
     buildConfigField("String", "DEFAULT_CLIENT_KEY", "\"\"")
+    buildConfigField("String", "SUPABASE_URL", "\"\"")
+    buildConfigField("String", "SUPABASE_ANON_KEY", "\"\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

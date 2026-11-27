@@ -16,6 +16,8 @@ import com.example.data.model.VerifyRequest
 import com.example.data.model.ViolationRequest
 import com.example.data.model.ViolationResponse
 import com.example.data.network.NetworkModule
+import com.example.data.network.SupabaseConfigResolver
+import com.example.data.network.SupabaseExamService
 import com.example.data.network.ViolationQueueManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,7 +29,8 @@ import java.nio.charset.StandardCharsets
 class ExamRepository(
     context: Context,
     private val configStore: AppConfigStore = AppConfigStore(context),
-    private val violationQueue: ViolationQueueManager = ViolationQueueManager(configStore)
+    private val violationQueue: ViolationQueueManager = ViolationQueueManager(configStore),
+    private val supabaseService: SupabaseExamService = SupabaseExamService()
 ) {
     private val appContext = context.applicationContext
     private val errorAdapter = NetworkModule.moshi.adapter(ApiErrorResponse::class.java)
@@ -35,13 +38,30 @@ class ExamRepository(
     fun getDeviceId(): String = DeviceIdentityProvider.getDeviceId(appContext)
 
     /**
-     * Memvalidasi QR paket ujian ke POST https://proforkoc.github.io/exambro/api/exambro/decode-qr.
-     * Jika host berupa server statis GitHub Pages (mengembalikan HTTP 404/405 pada POST),
-     * dilakukan fallback parsing lokal untuk format QR token, URL berparameter, atau JSON paket.
+     * Mengekstrak payload QR Code paket ujian (teks token langsung, URL berparameter/hash,
+     * JSON/Base64 JSON, atau payload terenkripsi via POST /api/exambro/decode-qr).
+     * Bila token langsung terbaca dari QR, detail paket juga diperkaya dari Supabase bila tersedia.
      */
     suspend fun decodeQrPayload(rawQrPayload: String): ApiResult<DecodedExamPackage> =
         withContext(Dispatchers.IO) {
             val cleaned = rawQrPayload.trim()
+            if (cleaned.isEmpty()) {
+                return@withContext ApiResult.Error("Isi QR Code kosong.")
+            }
+
+            // 1. Coba ekstraksi token langsung (teks token, URL query/hash, JSON, key=value)
+            val localPkg = extractLocalPackageFromQr(cleaned)
+            val localToken = localPkg?.examToken?.trim().orEmpty()
+            if (localPkg != null && localToken.isNotEmpty()) {
+                val enriched = runCatching { supabaseService.lookupPackageByToken(localToken) }.getOrNull()
+                if (enriched != null) {
+                    return@withContext ApiResult.Success(enriched)
+                }
+                return@withContext ApiResult.Success(localPkg)
+            }
+
+            // 2. Jika payload berupa ciphertext terenkripsi atau tidak memiliki token terbaca,
+            // kirim ke backend /api/exambro/decode-qr
             try {
                 val api = NetworkModule.getApiService(configStore)
                 val response = api.decodeQr(DecodeQrRequest(qrPayload = cleaned))
@@ -56,7 +76,7 @@ class ExamRepository(
                     }
                     val resolvedToken = body.examToken?.trim()?.takeIf { it.isNotEmpty() }
                         ?: body.token?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: extractLocalPackageFromQr(cleaned)?.examToken
+                        ?: localPkg?.examToken
 
                     val pkg = DecodedExamPackage(
                         packageId = body.packageId ?: "",
@@ -71,12 +91,11 @@ class ExamRepository(
                     )
                     ApiResult.Success(pkg)
                 } else if (response.code() == 405 || response.code() == 404) {
-                    val localPkg = extractLocalPackageFromQr(cleaned)
                     if (localPkg != null) {
                         ApiResult.Success(localPkg)
                     } else {
                         ApiResult.Error(
-                            "QR terenkripsi tidak dapat didekode oleh server statis (HTTP ${response.code()}). Silakan ketik Token Ujian secara manual."
+                            "Format QR tidak mengandung Token Ujian yang terbaca dan endpoint dekripsi tidak tersedia (HTTP ${response.code()}). Ketik Token Ujian secara manual."
                         )
                     }
                 } else {
@@ -86,7 +105,6 @@ class ExamRepository(
                     )
                 }
             } catch (e: IOException) {
-                val localPkg = extractLocalPackageFromQr(cleaned)
                 if (localPkg != null) {
                     ApiResult.Success(localPkg)
                 } else {
@@ -99,9 +117,9 @@ class ExamRepository(
 
     /**
      * Memverifikasi Token Ujian, NIS, PIN Semester, dan device_id ke /api/exambro/verify.
-     * Menolak keras respons 401/403/423/LOCKED_VIOLATION dari backend.
-     * Jika host mengembalikan HTTP 404/405 (static GitHub Pages), sesi divalidasi lokal dan
-     * kredensial diteruskan ke halaman web https://proforkoc.github.io/exambro di WebView.
+     * Bila server utama berupa static hosting (HTTP 404/405), verifikasi dilakukan secara ketat
+     * terhadap database Supabase (token aktif, NIS & PIN cocok, dan bukan LOCKED_VIOLATION).
+     * Tidak pernah membuka WebView jika verifikasi gagal.
      */
     suspend fun verifyParticipant(
         examToken: String,
@@ -146,12 +164,40 @@ class ExamRepository(
                     )
                 }
 
-                val resolvedExamUrl = resolveExamUrl(body.examUrl ?: body.sessionUrl)
+                val cfgHint = runCatching { SupabaseConfigResolver.resolve()?.studentRouteHint }.getOrNull()
+                val rawExamUrl = body.examUrl ?: body.sessionUrl
+                val resolvedExamUrl = if (rawExamUrl.isNullOrBlank()) {
+                    supabaseService.buildStudentExamUrl(
+                        explicitUrl = decodedPackage?.examUrl,
+                        routeHint = cfgHint,
+                        examToken = cleanToken,
+                        nis = cleanNis,
+                        semesterPin = cleanPin,
+                        sessionToken = token,
+                        deviceId = deviceId
+                    )
+                } else {
+                    supabaseService.buildStudentExamUrl(
+                        explicitUrl = resolveExamUrl(rawExamUrl),
+                        routeHint = cfgHint,
+                        examToken = cleanToken,
+                        nis = cleanNis,
+                        semesterPin = cleanPin,
+                        sessionToken = token,
+                        deviceId = deviceId
+                    )
+                }
                 val studentLabel = body.studentName ?: "NIS ${body.nis ?: cleanNis}"
                 val pkgName = body.packageName ?: decodedPackage?.packageName ?: "Ujian ExambroPro"
 
                 configStore.saveSessionToken(token)
-                configStore.saveActiveExamMeta(resolvedExamUrl, pkgName, studentLabel)
+                configStore.saveActiveExamMeta(
+                    examUrl = resolvedExamUrl,
+                    packageName = pkgName,
+                    studentInfo = studentLabel,
+                    examToken = cleanToken,
+                    studentNis = body.nis ?: cleanNis
+                )
 
                 ApiResult.Success(
                     VerifiedExamSession(
@@ -168,35 +214,13 @@ class ExamRepository(
                     )
                 )
             } else if (response.code() == 405 || response.code() == 404) {
-                // Static hosting (GitHub Pages) tidak melayani POST API; teruskan ke portal web
-                val fallbackToken = "EXB-${deviceId.take(8)}-${System.currentTimeMillis()}"
-                val baseExamUrl = decodedPackage?.examUrl?.takeIf { it.isNotBlank() }
-                    ?: AppConfigStore.SERVER_BASE_URL
-                val webPortalUrl = buildPortalUrlWithSession(
-                    baseExamUrl = baseExamUrl,
+                // Static hosting (GitHub Pages): verifikasi ketat langsung ke Supabase
+                supabaseService.verifyParticipant(
                     examToken = cleanToken,
                     nis = cleanNis,
                     semesterPin = cleanPin,
-                    deviceId = deviceId
-                )
-                val pkgName = decodedPackage?.packageName ?: "Ujian $cleanToken"
-
-                configStore.saveSessionToken(fallbackToken)
-                configStore.saveActiveExamMeta(webPortalUrl, pkgName, "NIS $cleanNis")
-
-                ApiResult.Success(
-                    VerifiedExamSession(
-                        sessionToken = fallbackToken,
-                        examUrl = webPortalUrl,
-                        studentName = "Peserta $cleanNis",
-                        nis = cleanNis,
-                        className = decodedPackage?.className ?: "-",
-                        packageName = pkgName,
-                        status = "ACTIVE",
-                        violationCount = 0,
-                        maxViolations = decodedPackage?.maxViolations ?: 3,
-                        supervisorPinOverride = null
-                    )
+                    deviceId = deviceId,
+                    configStore = configStore
                 )
             } else {
                 parseHttpError(
@@ -224,9 +248,15 @@ class ExamRepository(
                 val body = response.body() ?: SessionStatusResponse()
                 ApiResult.Success(body)
             } else if (response.code() == 405 || response.code() == 404) {
-                ApiResult.Error(
-                    "Endpoint buka kunci jarak jauh tidak tersedia pada server statis (HTTP ${response.code()}). Gunakan tombol 'Keluar Khusus Pengawas' dengan PIN pengawas."
-                )
+                val nis = configStore.getActiveStudentNis()
+                val examToken = configStore.getActiveExamToken()
+                if (nis.isNotBlank() && examToken.isNotBlank()) {
+                    supabaseService.fetchSessionStatus(nis = nis, examToken = examToken)
+                } else {
+                    ApiResult.Error(
+                        "Endpoint buka kunci jarak jauh tidak tersedia (HTTP ${response.code()}). Gunakan tombol 'Keluar Khusus Pengawas' dengan PIN pengawas."
+                    )
+                }
             } else {
                 parseHttpError(response, defaultMsg = "Gagal memeriksa status sesi ujian.")
             }
@@ -243,12 +273,13 @@ class ExamRepository(
         localViolationCount: Int
     ): ApiResult<ViolationResponse> = withContext(Dispatchers.IO) {
         val token = configStore.getSessionToken()
+        val deviceId = getDeviceId()
         val request = ViolationRequest(
             type = type,
             reason = reason,
             violationCount = localViolationCount,
             timestamp = System.currentTimeMillis(),
-            deviceId = getDeviceId()
+            deviceId = deviceId
         )
         if (token.isBlank()) {
             return@withContext ApiResult.Error("Token sesi kosong.")
@@ -262,9 +293,22 @@ class ExamRepository(
                 flushViolationQueue()
                 ApiResult.Success(body)
             } else if (response.code() == 405 || response.code() == 404) {
-                // Static server tidak menerima POST; penegakan pelanggaran tetap berjalan lokal
+                val nis = configStore.getActiveStudentNis()
+                val examToken = configStore.getActiveExamToken()
+                val sbResp = if (nis.isNotBlank() && examToken.isNotBlank()) {
+                    supabaseService.reportViolation(
+                        nis = nis,
+                        examToken = examToken,
+                        type = type,
+                        reason = reason,
+                        violationCount = localViolationCount,
+                        deviceId = deviceId
+                    )
+                } else {
+                    null
+                }
                 ApiResult.Success(
-                    ViolationResponse(
+                    sbResp ?: ViolationResponse(
                         status = "ACTIVE",
                         locked = false,
                         violationCount = localViolationCount
@@ -359,48 +403,39 @@ class ExamRepository(
         }
     }
 
-    private fun buildPortalUrlWithSession(
-        baseExamUrl: String,
-        examToken: String,
-        nis: String,
-        semesterPin: String,
-        deviceId: String
-    ): String {
-        val resolved = resolveExamUrl(baseExamUrl)
-        return Uri.parse(resolved).buildUpon()
-            .appendQueryParameter("token", examToken)
-            .appendQueryParameter("nis", nis)
-            .appendQueryParameter("pin", semesterPin)
-            .appendQueryParameter("device_id", deviceId)
-            .build()
-            .toString()
-    }
-
     internal fun extractLocalPackageFromQr(raw: String): DecodedExamPackage? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
 
-        // 1. Format JSON langsung atau Base64-encoded JSON
+        // 1. Format JSON langsung atau Base64-encoded JSON (termasuk objek nested data/payload)
         val jsonStr = when {
             trimmed.startsWith("{") -> trimmed
             else -> tryDecodeBase64Json(trimmed)
         }
         if (!jsonStr.isNullOrBlank()) {
-            val obj = runCatching { JSONObject(jsonStr) }.getOrNull()
-            if (obj != null) {
-                val token = obj.optString("exam_token").takeIf { it.isNotBlank() }
-                    ?: obj.optString("token").takeIf { it.isNotBlank() }
-                    ?: obj.optString("kode").takeIf { it.isNotBlank() }
-                    ?: obj.optString("code").takeIf { it.isNotBlank() }
+            val rootObj = runCatching { JSONObject(jsonStr) }.getOrNull()
+            if (rootObj != null) {
+                val obj = rootObj.optJSONObject("data")
+                    ?: rootObj.optJSONObject("payload")
+                    ?: rootObj
+                val token = listOf("exam_token", "examToken", "token", "kode_ujian", "kode", "code", "access_token")
+                    .firstNotNullOfOrNull { key ->
+                        obj.optString(key).takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    }
+                    ?: listOf("exam_token", "examToken", "token", "kode_ujian", "kode", "code")
+                        .firstNotNullOfOrNull { key ->
+                            rootObj.optString(key).takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                        }
+
                 if (!token.isNullOrBlank() || obj.has("package_name") || obj.has("title")) {
                     return DecodedExamPackage(
-                        packageId = obj.optString("package_id", ""),
+                        packageId = obj.optString("package_id", obj.optString("id", "")),
                         packageName = obj.optString("package_name")
                             .ifBlank { obj.optString("title", "Paket Ujian QR") },
                         subject = obj.optString("subject", "Universal Semua Mata Pelajaran"),
                         className = obj.optString("class_name")
                             .ifBlank { obj.optString("classroom", "Semua Kelas") },
-                        examToken = token?.uppercase(),
+                        examToken = token?.trim()?.uppercase(),
                         status = obj.optString("status", "READY").uppercase(),
                         examUrl = resolveExamUrl(obj.optString("exam_url").takeIf { it.isNotBlank() }),
                         maxViolations = obj.optInt("max_violations", 3).coerceAtLeast(1),
@@ -410,7 +445,7 @@ class ExamRepository(
             }
         }
 
-        // 2. Format URL (termasuk query parameter atau fragment #/?token=...)
+        // 2. Format URL (termasuk query parameter, fragment #/?token=..., atau segmen path)
         if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true) ||
             trimmed.startsWith("exambro://", ignoreCase = true)
@@ -419,25 +454,52 @@ class ExamRepository(
             val queryToken = uri?.let {
                 it.getQueryParameter("token")
                     ?: it.getQueryParameter("exam_token")
+                    ?: it.getQueryParameter("examToken")
+                    ?: it.getQueryParameter("kode_ujian")
                     ?: it.getQueryParameter("code")
                     ?: it.getQueryParameter("kode")
+                    ?: it.getQueryParameter("t")
                     ?: extractTokenFromFragment(it.fragment)
+                    ?: extractTokenFromPath(it.pathSegments)
             }
             val safeUrl = resolveExamUrl(trimmed)
+            if (!queryToken.isNullOrBlank()) {
+                return DecodedExamPackage(
+                    packageId = "",
+                    packageName = "Paket Ujian Web",
+                    subject = "Universal Semua Mata Pelajaran",
+                    className = "Semua Kelas",
+                    examToken = queryToken.trim().uppercase(),
+                    status = "READY",
+                    examUrl = safeUrl,
+                    maxViolations = 3,
+                    durationMinutes = 90
+                )
+            }
+        }
+
+        // 3. Format key-value / label (mis. "TOKEN: MTK8B2", "exam_token=MTK8B2", "Kode Ujian: MTK8B2")
+        val kvRegex = Regex(
+            """(?:exam_?token|token|kode_?ujian|kode|code)\s*[:=]\s*([A-Za-z0-9_-]{3,24})""",
+            RegexOption.IGNORE_CASE
+        )
+        val kvMatch = kvRegex.find(trimmed)
+        if (kvMatch != null) {
+            val extracted = kvMatch.groupValues[1].trim().uppercase()
             return DecodedExamPackage(
                 packageId = "",
-                packageName = "Paket Ujian Web",
+                packageName = "Paket Ujian ($extracted)",
                 subject = "Universal Semua Mata Pelajaran",
                 className = "Semua Kelas",
-                examToken = queryToken?.uppercase(),
+                examToken = extracted,
                 status = "READY",
-                examUrl = safeUrl,
+                examUrl = AppConfigStore.SERVER_BASE_URL,
                 maxViolations = 3,
                 durationMinutes = 90
             )
         }
 
-        // 3. Format prefix key-value (mis. TOKEN:MTK8B2 atau EXAMBRO|MTK8B2|...)
+        // 4. Format delimiter pipa (mis. EXAMBRO|MTK8B2|Matematika|VIII-A)
         if (trimmed.contains("|")) {
             val parts = trimmed.split("|").map { it.trim() }.filter { it.isNotEmpty() }
             val candidate = parts.firstOrNull {
@@ -459,7 +521,7 @@ class ExamRepository(
             }
         }
 
-        // 4. Token polos langsung (contoh: MTK8B2)
+        // 5. Token polos langsung (contoh: MTK8B2 atau MTK8A1)
         if (trimmed.length in 3..24 &&
             trimmed.all { it.isLetterOrDigit() || it == '-' || it == '_' }
         ) {
@@ -480,12 +542,41 @@ class ExamRepository(
     }
 
     private fun extractTokenFromFragment(fragment: String?): String? {
-        if (fragment.isNullOrBlank() || !fragment.contains("?")) return null
-        val pseudoUri = runCatching { Uri.parse("https://dummy.local/${fragment.substringAfter("?")}") }
-            .getOrNull() ?: return null
-        return pseudoUri.getQueryParameter("token")
-            ?: pseudoUri.getQueryParameter("exam_token")
-            ?: pseudoUri.getQueryParameter("code")
+        if (fragment.isNullOrBlank()) return null
+        if (fragment.contains("?")) {
+            val pseudoUri = runCatching { Uri.parse("https://dummy.local/?${fragment.substringAfter("?")}") }
+                .getOrNull() ?: return null
+            return pseudoUri.getQueryParameter("token")
+                ?: pseudoUri.getQueryParameter("exam_token")
+                ?: pseudoUri.getQueryParameter("examToken")
+                ?: pseudoUri.getQueryParameter("kode_ujian")
+                ?: pseudoUri.getQueryParameter("code")
+                ?: pseudoUri.getQueryParameter("kode")
+                ?: pseudoUri.getQueryParameter("t")
+        }
+        val segment = fragment.trim('/').substringAfterLast('/')
+        return if (segment.length in 4..24 &&
+            segment.all { it.isLetterOrDigit() || it == '-' || it == '_' } &&
+            segment.lowercase() !in setOf("student", "siswa", "exam", "ujian", "login")
+        ) {
+            segment
+        } else {
+            null
+        }
+    }
+
+    private fun extractTokenFromPath(pathSegments: List<String>?): String? {
+        if (pathSegments.isNullOrEmpty()) return null
+        val triggerIndex = pathSegments.indexOfLast {
+            it.lowercase() in setOf("exam", "ujian", "token", "paket", "join")
+        }
+        if (triggerIndex >= 0 && triggerIndex + 1 < pathSegments.size) {
+            val candidate = pathSegments[triggerIndex + 1].trim()
+            if (candidate.length in 3..24 && candidate.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                return candidate
+            }
+        }
+        return null
     }
 
     private fun tryDecodeBase64Json(input: String): String? {

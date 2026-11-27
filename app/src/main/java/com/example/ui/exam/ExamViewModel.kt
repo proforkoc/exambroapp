@@ -25,9 +25,11 @@ data class ExamUiState(
     val packageName: String = "Ujian Sekolah",
     val studentName: String = "Peserta Ujian",
     val nis: String = "-",
+    val examToken: String = "",
     val className: String = "-",
     val examUrl: String = "",
     val sessionToken: String = "",
+    val deviceId: String = "",
     val clientKey: String = "",
     val allowedHost: String = "",
     val violationCount: Int = 0,
@@ -69,6 +71,8 @@ class ExamViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val token = configStore.getSessionToken()
         val clientKey = configStore.getClientKey()
+        val activeExamToken = configStore.getActiveExamToken()
+        val deviceId = repository.getDeviceId()
         val resolvedUrl = repository.resolveExamUrl(examUrl.ifBlank { configStore.getActiveExamUrl() })
         val host = runCatching { android.net.Uri.parse(resolvedUrl).host.orEmpty() }.getOrDefault("")
         supervisorPinOverride = supervisorPinFromServer?.takeIf { it.isNotBlank() }
@@ -78,9 +82,11 @@ class ExamViewModel(application: Application) : AndroidViewModel(application) {
                 packageName = packageName.ifBlank { "Ruang Ujian ExambroPro" },
                 studentName = studentName.ifBlank { "Peserta Ujian" },
                 nis = nis.ifBlank { "-" },
+                examToken = activeExamToken,
                 className = className.ifBlank { "-" },
                 examUrl = resolvedUrl,
                 sessionToken = token,
+                deviceId = deviceId,
                 clientKey = clientKey,
                 allowedHost = host,
                 violationCount = initialViolationCount,
