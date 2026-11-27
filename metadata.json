@@ -1,0 +1,6 @@
+{
+  "name": "ExambroPro",
+  "description": "Klien ujian Android native super ketat dengan verifikasi QR terenkripsi, deteksi integritas perangkat, Lock Task Mode, dan pengawasan pelanggaran real-time untuk ExamFlow Pro.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
