@@ -41,6 +41,22 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `extractLocalPackageFromQr parses token from plain text, JSON, and URL`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = ExamRepository(context)
+
+        assertEquals("MTK8B2", repo.extractLocalPackageFromQr("MTK8B2")?.examToken)
+        assertEquals(
+            "MTK8B2",
+            repo.extractLocalPackageFromQr("""{"exam_token":"mtk8b2","package_name":"Matematika"}""")?.examToken
+        )
+        assertEquals(
+            "MTK8B2",
+            repo.extractLocalPackageFromQr("https://proforkoc.github.io/exambro/?token=MTK8B2")?.examToken
+        )
+    }
+
+    @Test
     fun `moshi serializes decode qr and verify requests with snake case`() {
         val decodeAdapter = NetworkModule.moshi.adapter(DecodeQrRequest::class.java)
         val decodeJson = decodeAdapter.toJson(DecodeQrRequest("AES_GCM_PAYLOAD_RAW"))

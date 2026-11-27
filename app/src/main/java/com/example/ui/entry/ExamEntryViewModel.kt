@@ -166,7 +166,8 @@ class ExamEntryViewModel(application: Application) : AndroidViewModel(applicatio
                     examToken = token,
                     nis = nis,
                     semesterPin = pin,
-                    packageId = current.decodedPackage?.packageId
+                    packageId = current.decodedPackage?.packageId,
+                    decodedPackage = current.decodedPackage
                 )
             ) {
                 is ApiResult.Success -> {
